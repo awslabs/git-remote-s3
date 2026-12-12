@@ -16,6 +16,8 @@ from botocore.exceptions import (
 )
 from .git import get_remote_url, GitError
 import datetime
+import os
+from .crypto import write_new_key_file, CryptoError
 
 
 class Doctor:
@@ -238,7 +240,41 @@ class ManageBranch:
         print(f"Branch {self.branch} is now unprotected")
 
 
+def keygen_main(argv):
+    parser = argparse.ArgumentParser(
+        prog="git-s3 keygen",
+        description="Generate an encryption key file (mode 600). The key is "
+        "never printed.",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="~/.config/git-remote-s3/key",
+        help="where to write the key (default: %(default)s)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        write_new_key_file(args.output)
+    except CryptoError as e:
+        sys.stderr.write(f"fatal: {e}\n")
+        sys.exit(1)
+    path = os.path.expanduser(args.output)
+    sys.stderr.write(
+        f"Key written to {path} (mode 600).\n"
+        "BACK IT UP NOW in a password manager, separately from the repository and "
+        "the bucket. If it is lost, the data in the bucket cannot be recovered.\n"
+        f"Use it with: export GIT_REMOTE_S3_KEY_FILE={path}\n"
+    )
+    sys.exit(0)
+
+
 def main():
+    if sys.argv[1:2] == ["keygen"]:
+        keygen_main(sys.argv[2:])
+    manage_main()
+
+
+def manage_main():
     parser = argparse.ArgumentParser()
     parser.add_argument("command")
     parser.add_argument(
