@@ -1,3 +1,4 @@
+import pytest
 from mock import patch
 from io import BytesIO
 from git_remote_s3 import S3Remote, UriScheme
@@ -178,3 +179,14 @@ def test_cmd_fetch_thread_safety(session_client_mock, unbundle_mock):
 
     # Verify SHA1 appears in fetched_refs
     assert SHA1 in s3_remote.fetched_refs
+
+
+@patch("git_remote_s3.git.unbundle")
+@patch("boto3.Session.client")
+def test_process_fetch_cmds_propagates_errors(session_client_mock, unbundle_mock):
+    """A failing fetch must raise instead of being silently dropped"""
+    s3_remote = S3Remote(UriScheme.S3, None, "test_bucket", "test_prefix")
+    unbundle_mock.side_effect = RuntimeError("unbundle failed")
+
+    with pytest.raises(RuntimeError, match="unbundle failed"):
+        s3_remote.process_fetch_cmds([f"fetch {SHA1} refs/heads/{BRANCH}"])

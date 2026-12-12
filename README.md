@@ -12,6 +12,7 @@ It also provide an implementation of the [git-lfs custom transfer](https://githu
 - [Prerequisites](#prerequisites)
 - [Security](#security)
   - [Data encryption](#data-encryption)
+  - [Client-side encryption](#client-side-encryption)
   - [Access control](#access-control)
 - [Use S3 remotes](#use-s3-remotes)
   - [Create a new repo](#create-a-new-repo)
@@ -98,6 +99,56 @@ Before you can use `git-remote-s3`, you must:
 ### Data encryption
 
 All data is encrypted at rest and in transit by default. To add an additional layer of security you can use customer managed KMS keys to encrypt the data at rest on the S3 bucket. We recommend to use [Bucket keys](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html) to minimize the KMS costs.
+
+### Client-side encryption
+
+Optionally, bundles can be encrypted on your machine before upload and decrypted after download, so the storage provider only ever sees ciphertext. Encryption is **off by default**: without a key `git-remote-s3` behaves exactly as before. It is turned on by providing a key.
+
+**Setup**
+
+Encryption needs the optional `pyrage` package, installed with the `encryption` extra. Without it everything else works as before, and using a key gives an error that tells you what to install.
+
+```bash
+pip install 'git-remote-s3[encryption]'
+git-s3 keygen -o ~/.config/git-remote-s3/key    # writes the key with mode 600, never prints it
+export GIT_REMOTE_S3_KEY_FILE=~/.config/git-remote-s3/key
+git remote add s3 s3://<profile>@<bucket>/<prefix>
+git push s3 main
+git clone s3://<profile>@<bucket>/<prefix> my-copy
+```
+
+Alternatively set `GIT_REMOTE_S3_KEY` to the key string (less safe: it ends up in the process environment). Setting both is an error, and so is an empty key file. A key file readable by group or others is refused.
+
+**Environment variables**
+
+| Variable | Effect |
+|---|---|
+| `GIT_REMOTE_S3_KEY_FILE` | Path to the key file. Enables encryption. |
+| `GIT_REMOTE_S3_KEY` | The key itself. Enables encryption. |
+| `GIT_REMOTE_S3_REQUIRE_ENCRYPTION=1` | Strict mode: if no key is configured, `push`, `fetch` and `clone` fail instead of writing or reading plaintext. Set it to make sure plaintext is never sent by accident, for example because the key variable is missing in a shell. Unrecognised values are an error (use `1`, or `0`/unset to disable). It does not apply to `git-lfs-s3`, which is never encrypted. |
+| `GIT_REMOTE_S3_ALLOW_PLAINTEXT=1` | Only relevant when a key is set: also accept unencrypted bundles that are already in the remote (for example pushed before you enabled encryption). They are rejected by default, and always in strict mode (`GIT_REMOTE_S3_REQUIRE_ENCRYPTION=1`). The next push with a key replaces them with encrypted ones. |
+
+**The key**: it is an [age](https://age-encryption.org) X25519 secret key (`AGE-SECRET-KEY-1...`). **If you lose it, the data in the bucket cannot be recovered.** Back it up in a password manager, separately from the repository and the bucket credentials. Everyone who needs to push or clone needs the same key. Key rotation is not implemented: to change keys, clone with the old key and push into a new prefix with the new key.
+
+**Format (version 1)**: `"GRS3ENC\n"` (8 bytes magic) + 1 byte format version (`0x01`) + an age v1 stream produced by the [`pyrage`](https://pypi.org/project/pyrage/) library. Every encryption uses a fresh random file key and nonce; the payload is ChaCha20-Poly1305 (AEAD) in 64 KiB chunks, so corruption, tampering and truncation are detected and abort the fetch with `decryption failed`. After decryption the bundle must also contain the commit named in the object key, so an object swapped with another branch's (validly encrypted) bundle is rejected. Objects with an unknown format or version are refused. No cryptography is implemented in this project.
+
+**What is encrypted and what is not**
+
+| Visible to the storage provider | Protected |
+|---|---|
+| bucket, prefix, branch names (object keys `refs/heads/<branch>/`), `HEAD` content (a branch name), commit SHA of each branch tip (in the object name) | all commit contents, file names, file contents, commit messages, authors, history (the whole bundle) |
+| object sizes and timing (approximate repo size, push frequency), number of branches | |
+| lock objects `LOCK#.lock`, `PROTECTED#` markers (empty) | |
+
+Limitations and things to know:
+
+- Branch names and tip SHAs are **not** hidden in v1. Hiding them would break `git-s3 doctor`, protected branches and prefix-based listing, so it is left for a later format version.
+- A malicious storage provider can still delete objects or roll a branch back to an older (validly encrypted) bundle of the same branch; AEAD does not prevent replay. It cannot forge content.
+- `s3+zip://` uploads an unencrypted `repo.zip` and is refused when a key is set. [Git LFS](#lfs) (`git-lfs-s3`) is **not** encrypted.
+- Bundles are encrypted from a temporary file on disk: the plaintext bundle exists briefly in the system temp directory and is deleted afterwards, but if the process is killed during a push (for example `kill -9` or power loss) an unencrypted bundle can be left in the temp directory.
+- Anything uploaded before enabling encryption (plaintext bundles, `repo.zip`) stays readable to the provider in bucket version history, replicas and backups until those are purged; overwriting the current object does not remove old versions.
+- `git-s3 doctor` and the other management commands do not use the key (they only touch object names, `HEAD` and locks, never bundle contents).
+- The end to end tests run only against a local S3 mock (moto); behaviour on a real provider, including support for the conditional writes used for locks, is not covered.
 
 ### Access control
 
