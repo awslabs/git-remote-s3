@@ -17,6 +17,9 @@ dependencies = [
     "urllib3 (>=2.8.0,<3.0.0)"
 ]
 
+[project.optional-dependencies]
+encryption = ["pyrage (>=1.4.0,<2.0.0)"]
+
 [project.scripts]
 git-remote-s3 = "git_remote_s3.remote:main"
 git-lfs-s3 = "git_remote_s3.lfs:main"
@@ -35,6 +38,7 @@ pytest = "^9.0.3"
 mock = "^5.1.0"
 black = "^26.3.1"
 coverage = "^7.6.1"
+pyrage = ">=1.4.0,<2.0.0"
 
 [build-system]
 requires = ["poetry-core"]

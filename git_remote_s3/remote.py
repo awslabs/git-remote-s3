@@ -24,6 +24,7 @@ import botocore.exceptions
 from git_remote_s3 import git
 from .enums import UriScheme
 from .common import parse_git_url
+from .crypto import Crypter, CryptoError
 import botocore
 from typing import Optional
 
@@ -74,6 +75,15 @@ class S3Remote:
             self.session = boto3.Session(profile_name=profile)
         else:
             self.session = boto3.Session()
+        # Encryption is optional: None unless a key is configured. Raises
+        # CryptoError if the key is invalid or, with
+        # GIT_REMOTE_S3_REQUIRE_ENCRYPTION set, missing.
+        self.crypter = Crypter.from_env()
+        if self.crypter is not None and uri_scheme == UriScheme.S3_ZIP:
+            raise CryptoError(
+                "s3+zip uploads an unencrypted repo.zip and cannot be used with "
+                "encryption; use s3:// instead"
+            )
         self.s3 = self.session.client("s3")
         try:
             self.s3.list_objects_v2(Bucket=bucket, Prefix=prefix)
@@ -128,6 +138,9 @@ class S3Remote:
         try:
             temp_dir = tempfile.mkdtemp(prefix="git_remote_s3_fetch_")
             bundle_path = f"{temp_dir}/{sha}.bundle"
+            download_path = (
+                bundle_path if self.crypter is None else f"{temp_dir}/{sha}.enc"
+            )
 
             # Use TransferConfig for multipart download
             # Multipart Threshold (64 MB):
@@ -151,11 +164,18 @@ class S3Remote:
             self.s3.download_file(
                 Bucket=self.bucket,
                 Key=f"{self.prefix}/{ref}/{sha}.bundle",
-                Filename=bundle_path,
+                Filename=download_path,
                 Config=config,
             )
 
-            logger.info(f"fetched {bundle_path} {ref}")
+            logger.info(f"fetched {download_path} {ref}")
+
+            if self.crypter is not None:
+                self.crypter.decrypt_file(download_path, bundle_path)
+                try:
+                    git.verify_bundle_has_sha(bundle_path, sha)
+                except git.GitError as e:
+                    raise CryptoError(f"object {ref}/{sha}.bundle rejected: {e}")
 
             git.unbundle(folder=temp_dir, sha=sha, ref=ref)
             with self.fetched_refs_lock:
@@ -166,8 +186,9 @@ class S3Remote:
             raise e
         finally:
             if temp_dir is not None:
-                if os.path.exists(f"{temp_dir}/{sha}.bundle"):
-                    os.remove(f"{temp_dir}/{sha}.bundle")
+                for suffix in ("bundle", "enc"):
+                    if os.path.exists(f"{temp_dir}/{sha}.{suffix}"):
+                        os.remove(f"{temp_dir}/{sha}.{suffix}")
 
     def remove_remote_ref(self, remote_ref: str) -> str:
         logger.info(f"Removing remote ref {remote_ref}")
@@ -250,7 +271,12 @@ class S3Remote:
             if current_remote_to_remove != remote_to_remove:
                 return f'error {remote_ref} "stale remote. Please fetch and retry."?\n'
 
-            with open(temp_file, "rb") as f:
+            upload_file = temp_file
+            if self.crypter is not None:
+                upload_file = f"{temp_dir}/{sha}.enc"
+                self.crypter.encrypt_file(temp_file, upload_file)
+
+            with open(upload_file, "rb") as f:
                 self.s3.put_object(
                     Bucket=self.bucket,
                     Key=f"{self.prefix}/{remote_ref}/{sha}.bundle",
@@ -290,6 +316,8 @@ class S3Remote:
         except botocore.exceptions.ClientError as e:
             logger.info(f"fatal: {e}\n")
             return f'error {remote_ref} "{e}"?\n'
+        except CryptoError as e:
+            return f'error {remote_ref} "{e}"?\n'
         finally:
             if lock_key:
                 try:
@@ -297,8 +325,9 @@ class S3Remote:
                 except Exception as e:
                     logger.info(f"failed to release lock {lock_key} for {remote_ref}: {e}")
                     return f'error {remote_ref} "failed to release lock. You may need to manually remove the lock {lock_key} from the server or use git-s3 doctor to fix."?\n'
-            if sha and os.path.exists(f"{temp_dir}/{sha}.bundle"):
-                os.remove(f"{temp_dir}/{sha}.bundle")
+            for suffix in ("bundle", "enc"):
+                if sha and os.path.exists(f"{temp_dir}/{sha}.{suffix}"):
+                    os.remove(f"{temp_dir}/{sha}.{suffix}")
 
     def init_remote_head(self, ref: str) -> None:
         """Initialise the remote HEAD reference if it does not exist
@@ -580,6 +609,10 @@ def main():
         UnknownCredentialError,
     ) as e:
         sys.stderr.write(f"fatal: invalid credentials {e}\n")
+        sys.stderr.flush()
+        sys.exit(1)
+    except CryptoError as e:
+        sys.stderr.write(f"fatal: {e}\n")
         sys.stderr.flush()
         sys.exit(1)
     except BucketNotFoundError as e:

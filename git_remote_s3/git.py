@@ -76,6 +76,23 @@ def unbundle(*, folder: str, sha: str, ref: str):
     )
 
 
+def verify_bundle_has_sha(bundle_path: str, sha: str) -> None:
+    """Check that the bundle advertises a head with the expected sha.
+
+    Guards against an object being swapped for another valid bundle.
+    """
+    result = subprocess.run(
+        ["git", "bundle", "list-heads", bundle_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if result.returncode != 0:
+        raise GitError(result.stderr.decode("utf8"))
+    shas = {line.split(" ")[0] for line in result.stdout.decode("utf8").splitlines()}
+    if sha not in shas:
+        raise GitError(f"bundle does not contain the expected commit {sha}")
+
+
 def rev_parse(ref: str) -> str:
     """Gets the sha of a ref
 
