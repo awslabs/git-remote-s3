@@ -489,6 +489,11 @@ class S3Remote:
             # Wait for all fetch commands to complete
             concurrent.futures.wait(futures)
 
+            # Propagate failures instead of silently dropping them: a failed
+            # fetch must not be reported to git as a successful one.
+            for future in futures:
+                future.result()
+
         logger.info(f"Completed processing {len(cmds)} fetch commands in parallel")
 
     def process_cmd(self, cmd: str):  # noqa: C901
